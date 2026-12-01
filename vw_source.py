@@ -369,9 +369,9 @@ def _session_fingerprint(session: str) -> str:
     return hashlib.sha256(session.encode("utf-8")).hexdigest()[:16]
 
 
-def _profile_bw_appdata(home_path: Path) -> Path:
+def _profile_bw_appdata(home_path: Path, directory: str = "bw-cli") -> Path:
     """Return a private ``bw`` state directory scoped to one Hermes profile."""
-    path = home_path / "plugin-data" / "vaultwarden" / "bw-cli"
+    path = home_path / "plugin-data" / "vaultwarden" / directory
     path.mkdir(mode=0o700, parents=True, exist_ok=True)
     try:
         path.chmod(0o700)
@@ -590,6 +590,7 @@ def mint_session(
     master_password_env: str = _DEFAULT_MASTER_PASSWORD_ENV,
     server_url: str = "",
     credentials_env: Optional[Mapping[str, str]] = None,
+    appdata_dir: Optional[Path] = None,
 ) -> str:
     """Mint a ``bw`` session without prompts or persistent session tokens.
 
@@ -601,7 +602,8 @@ def mint_session(
 
     ``credentials_env`` replaces the source environment as the place the
     three credential names are read from (e.g. values merged from
-    ``credentials_command``); it is never written anywhere.
+    ``credentials_command``); it is never written anywhere. ``appdata_dir``
+    lets a caller keep a separate CLI login under the current profile.
     """
     client_id_env = _safe_env_name(client_id_env, _DEFAULT_CLIENT_ID_ENV, "client_id_env")
     client_secret_env = _safe_env_name(
@@ -622,7 +624,8 @@ def mint_session(
     if missing:
         raise RuntimeError("auto_unlock requires environment variables: " + ", ".join(missing))
 
-    appdata_dir = _profile_bw_appdata(home_path)
+    if appdata_dir is None:
+        appdata_dir = _profile_bw_appdata(home_path)
     status = _bw_status(binary, appdata_dir)
     configured_server = str(status.get("serverUrl") or "").rstrip("/")
     requested_server = str(server_url or "").strip().rstrip("/")

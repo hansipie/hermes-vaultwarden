@@ -31,6 +31,41 @@ plugins:
 Install the `bw` CLI (not auto-installed): `npm install -g @bitwarden/cli`,
 snap, or the native binary from https://bitwarden.com/help/cli/.
 
+## Browser logins
+
+Hermes can also use this plugin to list and fill browser logins from one
+organization collection. This requires a Hermes release with the
+[trusted browser-vault plugin API](https://hermes-agent.nousresearch.com/docs/developer-guide/browser-vault-plugin).
+Hermes checks the plugin's provenance at registration. The user-directory
+installation above can still source environment secrets, but does not qualify
+for browser-vault registration.
+
+Use a dedicated Bitwarden Password Manager account with access to the target
+collection. Add the following to the profile's `config.yaml` after the plugin
+is available from a trusted source:
+
+```yaml
+vault:
+  vaultwarden:
+    enabled: true
+    server_url: https://vault.example.com
+    organization_id: "11111111-1111-4111-8111-111111111111"
+    collection_id: "22222222-2222-4222-8222-222222222222"
+    credentials_command: /path/to/your-vaultwarden-credentials-helper
+```
+
+Set `credentials_command` to a command string that reads the dedicated account's
+`BW_CLIENTID`, `BW_CLIENTSECRET`, and `BW_MASTER_PASSWORD` from a keyring or
+secret store. It uses the same `KEY=VALUE` interface as the setup mode below.
+The command should contain references or paths only. `binary_path` can pin the
+CLI executable and `credentials_command_timeout` sets the helper timeout in
+seconds. Browser unlock ignores inherited `BW_SESSION` and uses its own private
+CLI state under the current profile. It syncs before reading, checks the exact
+organization and collection UUIDs, and exposes only metadata to the agent.
+Passwords and supported TOTP codes are used by Hermes' exact-HTTPS-origin fill
+path. This backend reads logins only. Creating or updating logins uses the
+separate save path provided by Hermes.
+
 ## Setup modes
 
 ### Unattended services (recommended)

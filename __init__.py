@@ -1,9 +1,10 @@
-"""Hermes plugin: Vaultwarden / Bitwarden Password Manager secret source.
+"""Hermes plugin for Vaultwarden environment secrets and browser logins.
 
 Registers:
   * a ``vaultwarden`` :class:`SecretSource` (bulk) that pulls a vault
     item's custom fields via the ``bw`` CLI, and
-  * the ``hermes vaultwarden setup|status|sync|disable`` CLI tree.
+  * the ``hermes vaultwarden setup|status|sync|disable`` CLI tree, and
+  * a browser login backend on Hermes versions with the trusted plugin API.
 
 Install: symlink (or copy) this directory to ``~/.hermes/plugins/vaultwarden``
 and add ``vaultwarden`` to ``plugins.enabled`` in ``~/.hermes/config.yaml``
@@ -12,6 +13,7 @@ and add ``vaultwarden`` to ``plugins.enabled`` in ``~/.hermes/config.yaml``
 
 
 def register(ctx):
+    """Expose the secret source and let Hermes decide browser backend eligibility."""
     try:
         from . import vw_cli, vw_source
     except ImportError:  # loader without package context
@@ -29,3 +31,12 @@ def register(ctx):
             "via the bw CLI"
         ),
     )
+
+    register_browser_vault = getattr(ctx, "register_login_backend", None)
+    if register_browser_vault is not None:
+        if __package__:
+            from .vw_browser import VaultwardenLoginBackend
+        else:
+            from vw_browser import VaultwardenLoginBackend
+
+        register_browser_vault(VaultwardenLoginBackend())
