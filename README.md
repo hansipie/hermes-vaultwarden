@@ -64,8 +64,8 @@ never reused by the plugin across processes.
 
 Optionally set `persist_session_file: true` in auto mode to write a freshly
 minted token only after this fetch proves it with a successful vault read. The
-existing active profile `.env` is updated for ambient consumers when there are
-no duplicate assignments. The token belongs to the profile-isolated CLI state:
+existing active profile `.env` can be updated for ambient consumers. Later
+duplicate assignments can shadow the update. The token belongs to the profile-isolated CLI state:
 a `bw` process using it **must also** set `BITWARDENCLI_APPDATA_DIR` to
 `$HERMES_HOME/plugin-data/vaultwarden/bw-cli`. For example, after exporting the
 profile's `BW_SESSION` into the shell, run:
@@ -77,8 +77,12 @@ BITWARDENCLI_APPDATA_DIR="$HERMES_HOME/plugin-data/vaultwarden/bw-cli" bw list i
 This enables a separate `bw` CLI process to reuse the token; a consumer using
 its default CLI data directory cannot. It does not configure other consumers
 such as browser-vault automatically. The stored token is a plaintext
-vault-unlocking credential (not the master password), so enable this only when
-that tradeoff is acceptable. A proven remint replaces the stored value; expiry
+vault-unlocking credential (not the master password), granting the vault access
+of that account rather than read-only access. Enable this only when that tradeoff
+is acceptable. Persistence refuses an existing `.env` with group or other
+permission bits set; restrict it (for example, `chmod 600 "$HERMES_HOME/.env"`)
+first. This permission preflight cannot prevent a concurrent path or permission
+change before core's write. A proven remint replaces the stored value; expiry
 or reset does not itself remove it. Later
 duplicates shadow the new token for Hermes readers and produce a warning with
 line numbers. A missing `.env` is not created, except if it is removed between

@@ -1347,56 +1347,63 @@ class VaultwardenSource(SecretSource):
             result.error_kind = ErrorKind.INTERNAL
             return result
 
-        if gate:
-            with _AUTH_LOCK:
-                if (not _AUTH_RESETTING.get(auth_key[0])
-                        and _AUTH_GENERATIONS.get(auth_key[0], 0) == generation
-                        and _AUTH_SESSIONS.get(auth_key) == expected_session):
-                    _AUTH_SESSIONS[auth_key] = session
-        # Only this call's freshly minted token, proven by a real vault read,
-        # is eligible. Cached-token reads do not repeatedly rewrite the file.
-        if auto_unlock and minted_this_call and cfg.get("persist_session_file", False):
-            try:
-                from dotenv import dotenv_values
-                from io import StringIO
-                from hermes_cli.config import get_env_path, require_env_writable, save_env_value
+        # Keep validation, cache publication and the disk write in the same
+        # critical section as reset. A reset cannot logout between the check
+        # and the write, even when in-memory reuse is disabled.
+        with _AUTH_LOCK:
+            valid_generation = (auto_unlock and not _AUTH_RESETTING.get(auth_key[0])
+                                and _AUTH_GENERATIONS.get(auth_key[0], 0) == generation
+                                and (not gate or _AUTH_SESSIONS.get(auth_key) == expected_session))
+            if gate and valid_generation:
+                _AUTH_SESSIONS[auth_key] = session
+            # Only this call's freshly minted token, proven by a real vault read,
+            # is eligible. Cached-token reads do not repeatedly rewrite the file.
+            if auto_unlock and minted_this_call and cfg.get("persist_session_file", False) and not valid_generation:
+                result.warnings.append("persist_session_file: reset or newer session; session not persisted")
+            elif auto_unlock and minted_this_call and cfg.get("persist_session_file", False):
+                try:
+                    from dotenv import dotenv_values
+                    from io import StringIO
+                    from hermes_cli.config import get_env_path, require_env_writable, save_env_value
 
-                def assignment(line):
-                    return dotenv_values(stream=StringIO(line), interpolate=False).get(session_env)
+                    def assignment(line):
+                        return dotenv_values(stream=StringIO(line), interpolate=False).get(session_env)
 
-                env_path = get_env_path()  # Honors the routed profile-home override.
-                if env_path.parent.resolve() != Path(home_path).resolve():
-                    result.warnings.append("persist_session_file: active profile mismatch; session not persisted")
-                elif env_path.exists():
-                    lines = env_path.read_text(encoding="utf-8-sig", errors="replace").splitlines()
-                    matches = [i for i, line in enumerate(lines, 1)
-                               if assignment(line) is not None]
-                    # Preflight narrows common refusals; post-read checks the outcome
-                    # because the helper has no success return and rechecks policy.
-                    require_env_writable(session_env, "set")
-                    # Core may publish to os.environ or the routed scope. This is
-                    # intentional when opted in, not a memory-only guarantee.
-                    # Its default path repeats get_env_path(), so profile context may race.
-                    # Core's atomic replacement may replace a symlink, not its target.
-                    save_env_value(session_env, session)
-                    written = env_path.read_text(encoding="utf-8-sig", errors="replace").splitlines()
-                    first = next((value for line in written
-                                  if (value := assignment(line)) is not None), None)
-                    expected = session.replace("\n", "").replace("\r", "")
-                    if first != expected:
-                        result.warnings.append(
-                            "persist_session_file: session line not updated; env-write policy may have refused it"
-                        )
-                    if len(matches) > 1:
-                        numbers = ", ".join(str(i) for i in matches[1:])
-                        result.warnings.append(
-                            "persist_session_file: later duplicate assignment(s) at line(s) "
-                            + numbers + " shadow the session for ambient readers"
-                        )
-                # The existence check cannot prevent creation if the file disappears
-                # before core acquires its write lock.
-            except Exception:  # best effort; never expose exception text or token
-                result.warnings.append("persist_session_file: could not persist the session")
+                    env_path = get_env_path()  # Honors the routed profile-home override.
+                    if env_path.parent.resolve() != Path(home_path).resolve():
+                        result.warnings.append("persist_session_file: active profile mismatch; session not persisted")
+                    elif env_path.exists() and env_path.stat().st_mode & 0o077:
+                        result.warnings.append("persist_session_file: insecure .env permissions; session not persisted")
+                    elif env_path.exists():
+                        lines = env_path.read_text(encoding="utf-8-sig", errors="replace").splitlines()
+                        matches = [i for i, line in enumerate(lines, 1)
+                                   if assignment(line) is not None]
+                        # Preflight narrows common refusals; post-read checks the outcome
+                        # because the helper has no success return and rechecks policy.
+                        require_env_writable(session_env, "set")
+                        # Core may publish to os.environ or the routed scope. This is
+                        # intentional when opted in, not a memory-only guarantee.
+                        # Its default path repeats get_env_path(), so profile context may race.
+                        # Core's atomic replacement may replace a symlink, not its target.
+                        save_env_value(session_env, session)
+                        written = env_path.read_text(encoding="utf-8-sig", errors="replace").splitlines()
+                        first = next((value for line in written
+                                      if (value := assignment(line)) is not None), None)
+                        expected = session.replace("\n", "").replace("\r", "")
+                        if first != expected:
+                            result.warnings.append(
+                                "persist_session_file: session line not updated; env-write policy may have refused it"
+                            )
+                        if len(matches) > 1:
+                            numbers = ", ".join(str(i) for i in matches[1:])
+                            result.warnings.append(
+                                "persist_session_file: later duplicate assignment(s) at line(s) "
+                                + numbers + " shadow the session for ambient readers"
+                            )
+                    # The existence check cannot prevent creation if the file disappears
+                    # before core acquires its write lock.
+                except Exception:  # best effort; never expose exception text or token
+                    result.warnings.append("persist_session_file: could not persist the session")
         warnings = [_safe_diagnostic(w, sensitive, session_env, generic=False) for w in warnings]
 
         result.secrets = secrets

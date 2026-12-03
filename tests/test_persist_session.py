@@ -1,3 +1,5 @@
+import os
+import threading
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -9,6 +11,7 @@ import vw_source as vw
 @pytest.fixture
 def rig(tmp_path, monkeypatch):
     vw._reset_cache_for_tests(tmp_path)
+    old_umask = os.umask(0o077)
     monkeypatch.setattr(core, "get_hermes_home", lambda: tmp_path)
     monkeypatch.setattr(core, "ensure_hermes_home", lambda: None)
     monkeypatch.setattr(core, "require_env_writable", lambda *args: None)
@@ -22,6 +25,7 @@ def rig(tmp_path, monkeypatch):
     monkeypatch.setattr(vw, "fetch_vaultwarden_secrets", read)
     cfg = {"auto_unlock": True, "item_name": "x", "persist_session_file": True}
     yield tmp_path, cfg, vw.VaultwardenSource(), mint, read
+    os.umask(old_umask)
     vw._AUTH_SESSIONS.clear()
 
 
@@ -206,3 +210,66 @@ def test_failed_recovery_never_persists_unproven_session(rig, monkeypatch):
     result = source.fetch(cfg, home)
     assert result.error
     assert save.call_count == 1
+
+
+@pytest.mark.parametrize("reuse", [True, False])
+def test_reset_during_read_prevents_persist(rig, monkeypatch, reuse):
+    home, cfg, source, mint, read = rig
+    cfg["remint_on_auth_expired"] = reuse
+    env = home / ".env"
+    env.write_text("BW_SESSION=old\n")
+    save = Mock()
+    monkeypatch.setattr(core, "save_env_value", save)
+    def reset_then_read(**kwargs):
+        with vw._reset_auth_transaction(kwargs["appdata_dir"]):
+            pass
+        return {"A": "value"}, []
+    read.side_effect = reset_then_read
+    result = source.fetch(cfg, home)
+    assert result.ok and result.secrets == {"A": "value"}
+    save.assert_not_called()
+    assert env.read_text() == "BW_SESSION=old\n"
+    assert any("reset" in warning for warning in result.warnings)
+
+
+@pytest.mark.parametrize("mode", [0o644, 0o640, 0o604])
+def test_insecure_env_refuses_persistence(rig, monkeypatch, mode):
+    home, cfg, source, mint, read = rig
+    env = home / ".env"
+    env.write_text("BW_SESSION=old\n")
+    env.chmod(mode)
+    save = Mock()
+    monkeypatch.setattr(core, "save_env_value", save)
+    result = source.fetch(cfg, home)
+    assert result.ok and result.secrets == {"A": "value"}
+    save.assert_not_called()
+    assert env.read_text() == "BW_SESSION=old\n"
+    assert any("permission" in warning for warning in result.warnings)
+
+
+def test_reset_cannot_run_logout_during_write(rig, monkeypatch):
+    home, cfg, source, mint, read = rig
+    (home / ".env").write_text("BW_SESSION=old\n")
+    writing = threading.Event()
+    finish = threading.Event()
+    resetting = threading.Event()
+    def save(*args):
+        writing.set()
+        assert finish.wait(5)
+    monkeypatch.setattr(core, "save_env_value", save)
+    fetch_thread = threading.Thread(target=source.fetch, args=(cfg, home))
+    def reset():
+        with vw._reset_auth_transaction(vw._profile_bw_appdata(home)):
+            resetting.set()
+    fetch_thread.start()
+    try:
+        assert writing.wait(5)
+        reset_thread = threading.Thread(target=reset)
+        reset_thread.start()
+        assert not resetting.wait(0.2)
+    finally:
+        finish.set()
+        fetch_thread.join(5)
+    reset_thread.join(5)
+    assert not fetch_thread.is_alive() and not reset_thread.is_alive()
+    assert resetting.is_set()
