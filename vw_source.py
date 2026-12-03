@@ -15,7 +15,7 @@ Design summary
   → ``PATH``.
 * Interactive use can provide a ``BW_SESSION`` token.  Unattended use can
   mint one in memory from a personal API key plus the account master
-  password.  Auto-unlock never persists the session token, ignores any
+  password.  Auto-unlock can optionally persist a proven token, ignores any
   ``BW_SESSION`` from the environment, and isolates the ``bw`` data
   directory beneath the active Hermes home.
 * Secrets come from a single named vault item.  On every cache miss the
@@ -35,8 +35,8 @@ Design summary
   ``login.password`` and ``notes`` are *not* custom fields and are only
   exported when the user opts in via ``username_env`` / ``password_env``
   / ``notes_env`` — there's no default name to guess, so silence beats a
-  wrong guess.  :meth:`VaultwardenSource.fetch` never writes
-  ``os.environ`` itself.
+  wrong guess.  Opt-in persistence may publish the session to
+  ``os.environ`` or the current routed profile scope through Hermes core.
 * Caching is disabled by default because it stores resolved plaintext secret
   values.  When explicitly enabled it is two-layer (in-process dict + disk
   JSON via the shared
@@ -1055,8 +1055,7 @@ class VaultwardenSource(SecretSource):
                     "When true, authenticate with a personal API key and mint a "
                     "session in memory for the profile-isolated bw state. "
                     "session_env is ignored in this mode (a token from .env was "
-                    "never issued for the isolated state). The token is never "
-                    "persisted."
+                    "never issued for the isolated state). Persistence is opt-in."
                 ),
                 "default": False,
             },
@@ -1076,6 +1075,10 @@ class VaultwardenSource(SecretSource):
             "credentials_command_timeout_seconds": {
                 "description": "Hard timeout for one credentials_command run",
                 "default": _CRED_CMD_TIMEOUT,
+            },
+            "persist_session_file": {
+                "description": "Write freshly minted, proven auto-unlock tokens to an existing profile .env for ambient consumers; auto-unlock still ignores that token",
+                "default": False,
             },
             "client_id_env": {
                 "description": "Env var holding the personal API-key client ID",
@@ -1174,13 +1177,28 @@ class VaultwardenSource(SecretSource):
         # issued for a different state dir (or a previous unlock).
         session = "" if auto_unlock else env_session
         if auto_unlock and env_session:
-            result.warnings.append(
-                f"auto_unlock: ignoring {session_env} from the environment; "
-                "a session is used or minted for the profile-isolated bw state"
-            )
+            persisted_matches = False
+            if cfg.get("persist_session_file", False):
+                try:
+                    from agent.secret_scope import load_env_file
+                    from hermes_cli.config import get_env_path
+
+                    env_path = get_env_path()
+                    if env_path.parent.resolve() == Path(home_path).resolve():
+                        persisted_matches = load_env_file(env_path).get(session_env) == env_session
+                except Exception:
+                    # Unreadable, unavailable, or mismatched files must not
+                    # suppress a warning about an unrelated ambient token.
+                    pass
+            if not persisted_matches:
+                result.warnings.append(
+                    f"auto_unlock: ignoring {session_env} from the environment; "
+                    "a session is used or minted for the profile-isolated bw state"
+                )
         gate = auto_unlock and bool(cfg.get("remint_on_auth_expired", True))
         auth_key = None
         from_cache = False
+        minted_this_call = False
         credential_names = (
             str(cfg.get("client_id_env") or _DEFAULT_CLIENT_ID_ENV).strip(),
             str(cfg.get("client_secret_env") or _DEFAULT_CLIENT_SECRET_ENV).strip(),
@@ -1234,6 +1252,7 @@ class VaultwardenSource(SecretSource):
             if not session:
                 try:
                     session = _mint()
+                    minted_this_call = True
                     result.warnings.append("auto_unlock: minted an in-memory session")
                 except RuntimeError as exc:
                     result.error_kind = _classify_bw_error(str(exc))
@@ -1297,7 +1316,10 @@ class VaultwardenSource(SecretSource):
             return fetch_vaultwarden_secrets(**kwargs)
 
         try:
-            secrets, warnings = _read(session, force_read=gate and not from_cache)
+            force_read = auto_unlock and not from_cache and (
+                gate or bool(cfg.get("persist_session_file", False))
+            )
+            secrets, warnings = _read(session, force_read=force_read)
         except RuntimeError as exc:
             kind = _classify_bw_error(str(exc))
             original = _safe_diagnostic(str(exc), sensitive, session_env)[:500]
@@ -1311,6 +1333,7 @@ class VaultwardenSource(SecretSource):
                 return result
             try:
                 session = _mint()
+                minted_this_call = True
                 sensitive.append(session)
                 secrets, warnings = _read(session, force_read=True)
                 result.warnings.append("remint_on_auth_expired: read retried with an in-memory session")
@@ -1324,12 +1347,63 @@ class VaultwardenSource(SecretSource):
             result.error_kind = ErrorKind.INTERNAL
             return result
 
-        if gate:
-            with _AUTH_LOCK:
-                if (not _AUTH_RESETTING.get(auth_key[0])
-                        and _AUTH_GENERATIONS.get(auth_key[0], 0) == generation
-                        and _AUTH_SESSIONS.get(auth_key) == expected_session):
-                    _AUTH_SESSIONS[auth_key] = session
+        # Keep validation, cache publication and the disk write in the same
+        # critical section as reset. A reset cannot logout between the check
+        # and the write, even when in-memory reuse is disabled.
+        with _AUTH_LOCK:
+            valid_generation = (auto_unlock and not _AUTH_RESETTING.get(auth_key[0])
+                                and _AUTH_GENERATIONS.get(auth_key[0], 0) == generation
+                                and (not gate or _AUTH_SESSIONS.get(auth_key) == expected_session))
+            if gate and valid_generation:
+                _AUTH_SESSIONS[auth_key] = session
+            # Only this call's freshly minted token, proven by a real vault read,
+            # is eligible. Cached-token reads do not repeatedly rewrite the file.
+            if auto_unlock and minted_this_call and cfg.get("persist_session_file", False) and not valid_generation:
+                result.warnings.append("persist_session_file: reset or newer session; session not persisted")
+            elif auto_unlock and minted_this_call and cfg.get("persist_session_file", False):
+                try:
+                    from dotenv import dotenv_values
+                    from io import StringIO
+                    from hermes_cli.config import get_env_path, require_env_writable, save_env_value
+
+                    def assignment(line):
+                        return dotenv_values(stream=StringIO(line), interpolate=False).get(session_env)
+
+                    env_path = get_env_path()  # Honors the routed profile-home override.
+                    if env_path.parent.resolve() != Path(home_path).resolve():
+                        result.warnings.append("persist_session_file: active profile mismatch; session not persisted")
+                    elif env_path.exists() and env_path.stat().st_mode & 0o077:
+                        result.warnings.append("persist_session_file: insecure .env permissions; session not persisted")
+                    elif env_path.exists():
+                        lines = env_path.read_text(encoding="utf-8-sig", errors="replace").splitlines()
+                        matches = [i for i, line in enumerate(lines, 1)
+                                   if assignment(line) is not None]
+                        # Preflight narrows common refusals; post-read checks the outcome
+                        # because the helper has no success return and rechecks policy.
+                        require_env_writable(session_env, "set")
+                        # Core may publish to os.environ or the routed scope. This is
+                        # intentional when opted in, not a memory-only guarantee.
+                        # Its default path repeats get_env_path(), so profile context may race.
+                        # Core's atomic replacement may replace a symlink, not its target.
+                        save_env_value(session_env, session)
+                        written = env_path.read_text(encoding="utf-8-sig", errors="replace").splitlines()
+                        first = next((value for line in written
+                                      if (value := assignment(line)) is not None), None)
+                        expected = session.replace("\n", "").replace("\r", "")
+                        if first != expected:
+                            result.warnings.append(
+                                "persist_session_file: session line not updated; env-write policy may have refused it"
+                            )
+                        if len(matches) > 1:
+                            numbers = ", ".join(str(i) for i in matches[1:])
+                            result.warnings.append(
+                                "persist_session_file: later duplicate assignment(s) at line(s) "
+                                + numbers + " shadow the session for ambient readers"
+                            )
+                    # The existence check cannot prevent creation if the file disappears
+                    # before core acquires its write lock.
+                except Exception:  # best effort; never expose exception text or token
+                    result.warnings.append("persist_session_file: could not persist the session")
         warnings = [_safe_diagnostic(w, sensitive, session_env, generic=False) for w in warnings]
 
         result.secrets = secrets
