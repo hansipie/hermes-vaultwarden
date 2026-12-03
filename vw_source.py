@@ -1177,10 +1177,24 @@ class VaultwardenSource(SecretSource):
         # issued for a different state dir (or a previous unlock).
         session = "" if auto_unlock else env_session
         if auto_unlock and env_session:
-            result.warnings.append(
-                f"auto_unlock: ignoring {session_env} from the environment; "
-                "a session is used or minted for the profile-isolated bw state"
-            )
+            persisted_matches = False
+            if cfg.get("persist_session_file", False):
+                try:
+                    from agent.secret_scope import load_env_file
+                    from hermes_cli.config import get_env_path
+
+                    env_path = get_env_path()
+                    if env_path.parent.resolve() == Path(home_path).resolve():
+                        persisted_matches = load_env_file(env_path).get(session_env) == env_session
+                except Exception:
+                    # Unreadable, unavailable, or mismatched files must not
+                    # suppress a warning about an unrelated ambient token.
+                    pass
+            if not persisted_matches:
+                result.warnings.append(
+                    f"auto_unlock: ignoring {session_env} from the environment; "
+                    "a session is used or minted for the profile-isolated bw state"
+                )
         gate = auto_unlock and bool(cfg.get("remint_on_auth_expired", True))
         auth_key = None
         from_cache = False
@@ -1343,10 +1357,12 @@ class VaultwardenSource(SecretSource):
         # is eligible. Cached-token reads do not repeatedly rewrite the file.
         if auto_unlock and minted_this_call and cfg.get("persist_session_file", False):
             try:
-                from hermes_cli.config import (
-                    _env_line_defines_key, _quote_env_value, get_env_path,
-                    require_env_writable, save_env_value,
-                )
+                from dotenv import dotenv_values
+                from io import StringIO
+                from hermes_cli.config import get_env_path, require_env_writable, save_env_value
+
+                def assignment(line):
+                    return dotenv_values(stream=StringIO(line), interpolate=False).get(session_env)
 
                 env_path = get_env_path()  # Honors the routed profile-home override.
                 if env_path.parent.resolve() != Path(home_path).resolve():
@@ -1354,7 +1370,7 @@ class VaultwardenSource(SecretSource):
                 elif env_path.exists():
                     lines = env_path.read_text(encoding="utf-8-sig", errors="replace").splitlines()
                     matches = [i for i, line in enumerate(lines, 1)
-                               if _env_line_defines_key(line, session_env)]
+                               if assignment(line) is not None]
                     # Preflight narrows common refusals; post-read checks the outcome
                     # because the helper has no success return and rechecks policy.
                     require_env_writable(session_env, "set")
@@ -1364,10 +1380,10 @@ class VaultwardenSource(SecretSource):
                     # Core's atomic replacement may replace a symlink, not its target.
                     save_env_value(session_env, session)
                     written = env_path.read_text(encoding="utf-8-sig", errors="replace").splitlines()
-                    first = next((line for line in written
-                                  if _env_line_defines_key(line, session_env)), None)
-                    expected = _quote_env_value(session.replace("\n", "").replace("\r", ""))
-                    if first != f"{session_env}={expected}":
+                    first = next((value for line in written
+                                  if (value := assignment(line)) is not None), None)
+                    expected = session.replace("\n", "").replace("\r", "")
+                    if first != expected:
                         result.warnings.append(
                             "persist_session_file: session line not updated; env-write policy may have refused it"
                         )

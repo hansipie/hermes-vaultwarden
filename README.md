@@ -53,8 +53,9 @@ hermes vaultwarden setup --auto-unlock \
 At startup the plugin checks the CLI state, logs in with `bw login --apikey`
 only when unauthenticated, and unlocks with `bw unlock --passwordenv … --raw`.
 By default the session token remains in process memory; any `BW_SESSION` already present
-in the environment is ignored in this mode (with a warning), since it was not
-issued for the isolated CLI state. Each Hermes profile gets isolated
+in the environment is ignored in this mode. A warning is emitted unless opt-in
+persistence is enabled and the ambient value matches the active profile's `.env`.
+Each Hermes profile gets isolated
 CLI state under `$HERMES_HOME/plugin-data/vaultwarden/bw-cli`, so profiles do
 not share login state. Within one process, a session is reused only after a
 successful vault read. If a cached session expires, the plugin mints once and
@@ -63,8 +64,22 @@ never reused by the plugin across processes.
 
 Optionally set `persist_session_file: true` in auto mode to write a freshly
 minted token only after this fetch proves it with a successful vault read. The
-existing active profile `.env` is updated for ambient consumers, such as other
-tools reading `BW_SESSION`, when there are no duplicate assignments. Later
+existing active profile `.env` is updated for ambient consumers when there are
+no duplicate assignments. The token belongs to the profile-isolated CLI state:
+a `bw` process using it **must also** set `BITWARDENCLI_APPDATA_DIR` to
+`$HERMES_HOME/plugin-data/vaultwarden/bw-cli`. For example, after exporting the
+profile's `BW_SESSION` into the shell, run:
+
+```bash
+BITWARDENCLI_APPDATA_DIR="$HERMES_HOME/plugin-data/vaultwarden/bw-cli" bw list items
+```
+
+This enables a separate `bw` CLI process to reuse the token; a consumer using
+its default CLI data directory cannot. It does not configure other consumers
+such as browser-vault automatically. The stored token is a plaintext
+vault-unlocking credential (not the master password), so enable this only when
+that tradeoff is acceptable. A proven remint replaces the stored value; expiry
+or reset does not itself remove it. Later
 duplicates shadow the new token for Hermes readers and produce a warning with
 line numbers. A missing `.env` is not created, except if it is removed between
 the existence check and core's write lock. Auto mode still ignores this token on

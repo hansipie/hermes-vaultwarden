@@ -11,8 +11,9 @@ def rig(tmp_path, monkeypatch):
     vw._reset_cache_for_tests(tmp_path)
     monkeypatch.setattr(core, "get_hermes_home", lambda: tmp_path)
     monkeypatch.setattr(core, "ensure_hermes_home", lambda: None)
-    monkeypatch.setattr(core, "is_managed", lambda: False)
-    monkeypatch.setattr(core.managed_scope, "is_env_managed", lambda key: False)
+    monkeypatch.setattr(core, "require_env_writable", lambda *args: None)
+    # The real writer publishes to os.environ; preserve the caller's value.
+    monkeypatch.setenv("BW_SESSION", "test-initial")
     monkeypatch.setattr(vw, "get_source_environment", lambda: {})
     monkeypatch.setattr(vw, "find_bw", lambda *_: Path("/bin/bw"))
     mint = Mock(side_effect=["fresh token#one", "fresh-token-two"])
@@ -115,10 +116,10 @@ def test_policy_changes_after_preflight_warns_and_preserves_result(rig, monkeypa
     env = home / ".env"
     env.write_text("BW_SESSION=old\n")
     baseline = successful_baseline(rig)
-    blocked = Mock(return_value=True)
-    monkeypatch.setattr(core, "_env_write_blocked", blocked)
+    blocked = Mock()
+    monkeypatch.setattr(core, "save_env_value", blocked)
     result = source.fetch(cfg, home)
-    blocked.assert_called_once_with("BW_SESSION", "set")
+    blocked.assert_called_once_with("BW_SESSION", "fresh token#one")
     assert env.read_text() == "BW_SESSION=old\n"
     assert_preserved_and_redacted(result, baseline)
     assert any("not updated" in w.lower() for w in result.warnings)
@@ -143,7 +144,9 @@ def test_real_managed_refusal_warns_without_token(rig, monkeypatch):
     env = home / ".env"
     env.write_text("BW_SESSION=old\n")
     baseline = successful_baseline(rig)
-    monkeypatch.setattr(core.managed_scope, "is_env_managed", lambda key: True)
+    def refuse(*args):
+        raise ValueError("managed")
+    monkeypatch.setattr(core, "require_env_writable", refuse)
     result = source.fetch(cfg, home)
     assert_preserved_and_redacted(result, baseline)
     assert env.read_text() == "BW_SESSION=old\n"
