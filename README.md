@@ -192,8 +192,10 @@ setup to migrate to unattended authentication and immutable `item_id` lookup.
   emitted.
 - Bootstrap variables are **protected** — vault fields cannot overwrite the
   session, API-key, or master-password variables used to reach the vault.
-- **Child processes**: Hermes strips `BW_SESSION` from every spawned child
-  (terminal tool, subprocesses). It strips `BW_CLIENTSECRET` and
+- **Child processes**: with hermes-agent v1.0.4 or later, Hermes strips the
+  session token (`BW_SESSION`, or the variable `session_env` names) from the
+  children it spawns (terminal tool, subprocesses). Older versions can leak
+  it to them in session mode: update Hermes. Hermes strips `BW_CLIENTSECRET` and
   `BW_MASTER_PASSWORD` too, because `setup --auto-unlock` writes
   `client_secret_env` / `master_password_env` into `config.yaml` (Hermes
   withholds any var a `*_secret_env` / `*_password_env` field names). If
