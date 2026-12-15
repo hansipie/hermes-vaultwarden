@@ -20,5 +20,5 @@ jobs:
   test:
     uses: ./.github/workflows/test.yml
     with:
-      # NousResearch/hermes-agent main, 2026-11-19
-      hermes_ref: caafe5389ae585ef77387a962aee05b1bcf17029
+      # NousResearch/hermes-agent main, 2026-12-15
+      hermes_ref: 542e1592341880dcc9049e461dd9f2fd421ddedc
