@@ -605,57 +605,66 @@ class TestVaultwardenSourceFetch:
         assert self.source.token_env({"session_env": "MY_BW_TOKEN"}) == "MY_BW_TOKEN"
         assert self.source.token_env({"session_env": "not a name"}) == "BW_SESSION"
 
-    @staticmethod
-    def _probe_child_env(tmp_path, *, register_first: bool) -> list:
-        """Env names Hermes' public hermes_subprocess_env() keeps, computed in a
-        fresh interpreter where the plugin registers before or after the spawn
-        policy module is imported."""
+    @pytest.mark.parametrize("session_env", ["BW_SESSION", "MY_VAULT_TOK"])
+    @pytest.mark.parametrize("register_first", [True, False])
+    def test_session_stripped_from_child_env(
+        self, tmp_path, register_first, session_env
+    ):
+        """Hermes strips the session token from every child env it builds.
+
+        Checked end to end in a fresh interpreter, in both import orders. Real
+        startup imports the spawn policy before plugin discovery; hermes-agent
+        before PR 165789 (v1.0.4) froze the strip list at that import and
+        ignored a custom session_env, so the token leaked (issue #18).
+        Never skipped: if Hermes renames the API or stops stripping the token,
+        this must fail loudly (issue #11).
+        """
         import os
         import sys
         import textwrap
 
+        hermes_home = tmp_path / ".hermes"
+        hermes_home.mkdir()
+        (hermes_home / "config.yaml").write_text(
+            "secrets:\n  vaultwarden:\n    enabled: true\n"
+            f"    item_name: Hermes\n    session_env: {session_env}\n"
+        )
         register = textwrap.dedent("""
             from agent.secret_sources import registry
             import vw_source as vw
             registry.register_source(vw.VaultwardenSource())
         """)
-        policy = "from tools.environments.local import hermes_subprocess_env\n"
-        probe = "import json\n" + (
+        policy = "import tools.environments.local as local\n"
+        probe = (
             register + policy if register_first else policy + register
         ) + textwrap.dedent("""
-            base = {"BW_SESSION": "probe-token", "KEEP_ME": "1"}
-            print(json.dumps(sorted(hermes_subprocess_env(base_env=base))))
+            import json
+            print(json.dumps({
+                "ordinary": sorted(local.hermes_subprocess_env()),
+                "terminal": sorted(local._make_run_env({})),
+                "inherit_credentials": sorted(
+                    local.hermes_subprocess_env(inherit_credentials=True)
+                ),
+            }))
         """)
         env = {
             "PATH": os.environ.get("PATH", ""),
             "HOME": str(tmp_path),
-            "HERMES_HOME": str(tmp_path / ".hermes"),
+            "HERMES_HOME": str(hermes_home),
             "PYTHONPATH": os.pathsep.join(p for p in sys.path if p),
+            session_env: "probe-token",
+            "KEEP_ME": "1",
         }
         proc = subprocess.run(
             [sys.executable, "-c", probe], env=env, cwd=tmp_path,
             capture_output=True, text=True, timeout=120,
         )
         assert proc.returncode == 0, proc.stderr[-2000:]
-        child_env = json.loads(proc.stdout.strip().splitlines()[-1])
-        assert "KEEP_ME" in child_env, "probe is not exercising the real scrub"
-        return child_env
-
-    def test_session_stripped_from_child_env(self, tmp_path):
-        # Security guarantee: once this source is registered, Hermes strips its
-        # bootstrap token (token_env -> BW_SESSION) from spawned children.
-        # Checked end to end through the public hermes_subprocess_env() in a
-        # fresh interpreter (plugin registered, then the spawn policy imported).
-        # Never skipped: if Hermes renames the API or stops stripping the
-        # token, this must fail loudly (issue #11).
-        assert "BW_SESSION" not in self._probe_child_env(tmp_path, register_first=True)
-
-    def test_session_stripped_when_policy_imported_before_plugin(self, tmp_path):
-        # Real startup order: model_tools -> local_env_policy import ->
-        # built-in sources -> plugin discovery. Hermes used to freeze the strip
-        # list at import, so BW_SESSION leaked; since NousResearch/hermes-agent
-        # PR 165789 (v1.0.4) it reads the registered names at spawn time.
-        assert "BW_SESSION" not in self._probe_child_env(tmp_path, register_first=False)
+        child_envs = json.loads(proc.stdout.strip().splitlines()[-1])
+        for names in child_envs.values():
+            assert "KEEP_ME" in names, "probe is not exercising the real scrub"
+        leaks = [kind for kind, names in child_envs.items() if session_env in names]
+        assert leaks == []
 
     def test_protected_env_vars_follows_config(self):
         defaults = {
