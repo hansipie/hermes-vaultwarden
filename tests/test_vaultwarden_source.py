@@ -650,19 +650,11 @@ class TestVaultwardenSourceFetch:
         # token, this must fail loudly (issue #11).
         assert "BW_SESSION" not in self._probe_child_env(tmp_path, register_first=True)
 
-    @pytest.mark.xfail(
-        strict=True,
-        reason=(
-            "hermes-agent freezes _ALWAYS_STRIP_KEYS / _HERMES_PROVIDER_ENV_BLOCKLIST "
-            "when tools.environments.local_env_policy is imported. In real startup "
-            "model_tools imports it before plugin discovery registers this source, "
-            "so BW_SESSION reaches spawned children. Strict: when upstream fixes it "
-            "this XPASSes and fails the suite. Drop the marker then."
-        ),
-    )
     def test_session_stripped_when_policy_imported_before_plugin(self, tmp_path):
-        # Real startup order (traced on hermes-agent caafe53): model_tools ->
-        # local_env_policy import -> built-in sources -> plugin discovery.
+        # Real startup order: model_tools -> local_env_policy import ->
+        # built-in sources -> plugin discovery. Hermes used to freeze the strip
+        # list at import, so BW_SESSION leaked; since NousResearch/hermes-agent
+        # PR 165789 (v1.0.4) it reads the registered names at spawn time.
         assert "BW_SESSION" not in self._probe_child_env(tmp_path, register_first=False)
 
     def test_protected_env_vars_follows_config(self):
