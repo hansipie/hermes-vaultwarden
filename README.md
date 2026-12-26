@@ -63,6 +63,15 @@ never persisted for reuse across processes.
 Set `remint_on_auth_expired: false` to disable both reuse and recovery; auto
 mode then mints on every fetch. Session mode is unaffected.
 
+Each `bw unlock` ends the sessions other processes hold on the same CLI state.
+With auto-unlock, a fetch therefore locks the state directory (`hermes.lock`
+inside it) from before the unlock until the item is read, so services of one
+profile that start together take turns. A fetch waits at most half of
+`timeout_seconds` for its turn, then fails with a timeout error. There is no
+lock on Windows, and `setup` and `reset-auth` do not take it. Restart every
+Hermes service after updating the plugin: processes running an older version
+ignore the lock.
+
 Unattended mode requires an explicit HTTPS `server_url` and verifies that the
 CLI persisted it before sending credentials. Sandboxed wrappers that cannot
 write the profile directory therefore fail closed; use Bitwarden's standalone

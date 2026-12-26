@@ -48,7 +48,7 @@ Design summary
 
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 import hashlib
 import json
 import logging
@@ -58,9 +58,15 @@ import signal
 import subprocess
 import re
 import shutil
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, List, Mapping, Optional, Tuple
+
+try:
+    import fcntl
+except ImportError:  # Windows
+    fcntl = None
 
 from agent.secret_sources._cache import CachedFetch, DiskCache, resolve_cache_home
 from agent.secret_sources.base import (
@@ -130,6 +136,60 @@ def _reset_auth_transaction(appdata_dir: Path):
             _AUTH_RESETTING[profile] -= 1
             if not _AUTH_RESETTING[profile]:
                 del _AUTH_RESETTING[profile]
+
+
+# ``bw unlock`` replaces the session key in the state directory, which ends the
+# session of every other process using it, and all processes of a profile share
+# one directory.  _AUTH_LOCK only covers threads, so fetch() also takes this
+# file lock.  Lock file path -> [open file, holders]: counted per process, so a
+# fetch that Hermes gave up on cannot block the next one in its own process.
+_STATE_LOCKS: dict = {}
+_STATE_LOCKS_GUARD = threading.Lock()
+
+
+@contextmanager
+def _bw_state_lock(appdata_dir: Path, deadline: float):
+    """Keep other processes off ``appdata_dir``; no-op without ``fcntl`` (Windows).
+
+    Raises RuntimeError when another process still holds the lock at
+    ``deadline`` (``time.monotonic()``), and OSError when the file cannot be
+    locked.  The kernel drops the lock when its holder dies, so the empty file
+    left behind never blocks a later start.
+    """
+    if fcntl is None:
+        yield
+        return
+    path = str(Path(appdata_dir).resolve() / "hermes.lock")
+    while True:
+        with _STATE_LOCKS_GUARD:
+            hold = _STATE_LOCKS.get(path)
+            if hold is None:
+                lock_file = open(path, "a")
+                try:
+                    fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    hold = _STATE_LOCKS[path] = [lock_file, 0]
+                except BlockingIOError:
+                    lock_file.close()
+                except OSError:
+                    lock_file.close()
+                    raise
+            if hold is not None:
+                hold[1] += 1
+                break
+        if time.monotonic() >= deadline:
+            raise RuntimeError(
+                "timed out waiting for another Hermes process to finish with "
+                "this profile's bw state directory"
+            )
+        time.sleep(0.1)
+    try:
+        yield
+    finally:
+        with _STATE_LOCKS_GUARD:
+            hold[1] -= 1
+            if not hold[1]:
+                del _STATE_LOCKS[path]
+                hold[0].close()
 
 
 # Upper bound on bw output carried inside an exception.  Callers redact
@@ -1152,8 +1212,14 @@ class VaultwardenSource(SecretSource):
         }
 
     def fetch(self, cfg: dict, home_path: Path) -> FetchResult:
+        with ExitStack() as held:  # releases the bw state lock on every return
+            return self._fetch(cfg, home_path, held)
+
+    def _fetch(self, cfg: dict, home_path: Path, held: ExitStack) -> FetchResult:
         result = FetchResult()
         cfg = cfg if isinstance(cfg, dict) else {}
+        # Half the budget Hermes enforces: the rest is for the bw calls after it.
+        lock_deadline = time.monotonic() + self.fetch_timeout_seconds(cfg) / 2
 
         try:
             session_env = _safe_env_name(
@@ -1224,6 +1290,22 @@ class VaultwardenSource(SecretSource):
                     binary0, home_path=home_path, client_id_env=credential_names[0],
                     client_secret_env=credential_names[1], master_password_env=credential_names[2],
                     server_url=str(cfg.get("server_url") or ""), credentials_env=credentials_env,
+                )
+
+            # Held from before the first session use until the item is read,
+            # re-mint included: an unlock by another process in between would
+            # end this session.
+            try:
+                held.enter_context(_bw_state_lock(appdata_dir, lock_deadline))
+            except RuntimeError as exc:
+                result.error = str(exc)
+                result.error_kind = ErrorKind.TIMEOUT
+                return result
+            except OSError as exc:
+                # E.g. a filesystem without locks: read unlocked, as before.
+                result.warnings.append(
+                    f"auto_unlock: cannot lock the bw state directory ({exc.strerror}); "
+                    "another Hermes process starting now can end this session"
                 )
 
             with _AUTH_LOCK:

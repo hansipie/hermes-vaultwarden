@@ -473,3 +473,71 @@ def test_cli_safe_error_redacts_and_bounds(monkeypatch):
 def test_bw_error_text_is_bounded():
     proc = SimpleNamespace(stderr='', stdout='y' * 10_000)
     assert len(vw._bw_error_text(proc)) == vw._ERR_CAP
+
+
+# --- inter-process lock on the bw state directory ---
+
+
+@pytest.fixture
+def other_process(rig):
+    """Lock the state directory through a separate open file, as another process would."""
+    fcntl = pytest.importorskip("fcntl")
+    path = vw._profile_bw_appdata(rig.home) / "hermes.lock"
+
+    def lock():
+        held = open(path, "a")
+        try:
+            fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            held.close()
+            return None
+        return held
+    return lock
+
+
+def test_fetch_waits_for_another_process_and_holds_the_lock_until_read(rig, other_process, monkeypatch):
+    assert not rig.source.fetch(rig.cfg, rig.home).error  # caches mint-token-one
+    first = other_process()
+    calls_while_waiting = []
+
+    def sleep(_seconds):
+        calls_while_waiting.append(rig.read.call_count)
+        first.close()
+
+    def read(**kwargs):
+        assert other_process() is None
+        if kwargs["session"] == "mint-token-one":
+            raise RuntimeError("session expired")
+        return {"A": "b"}, []
+
+    monkeypatch.setattr(vw.time, "sleep", sleep)
+    rig.read.side_effect = read
+    result = rig.source.fetch(rig.cfg, rig.home)
+    assert calls_while_waiting == [1]  # only the first fetch had read
+    assert result.secrets == {"A": "b"}  # through the re-mint retry
+    assert rig.mint.call_count == 2
+    other_process().close()  # released
+
+
+def test_lock_wait_is_bounded_and_reported_as_a_timeout(rig, other_process, monkeypatch):
+    clock = [0.0]
+
+    def sleep(seconds):
+        clock[0] += seconds
+        assert clock[0] < 61, "waited past half of the default timeout_seconds (120)"
+
+    monkeypatch.setattr(vw.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(vw.time, "sleep", sleep)
+    with other_process():
+        result = rig.source.fetch(rig.cfg, rig.home)
+    assert result.error_kind == ErrorKind.TIMEOUT
+    assert "another Hermes process" in result.error
+    rig.mint.assert_not_called()
+
+
+def test_unusable_lock_file_warns_and_still_fetches(rig):
+    pytest.importorskip("fcntl")
+    (vw._profile_bw_appdata(rig.home) / "hermes.lock").mkdir()
+    result = rig.source.fetch(rig.cfg, rig.home)
+    assert result.secrets == {"A": "b"}
+    assert any("cannot lock the bw state directory" in w for w in result.warnings)
