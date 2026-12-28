@@ -1433,3 +1433,68 @@ class TestCredentialPointers:
             )
         assert result.ok
         assert any("cannot strip the credential" in w for w in result.warnings)
+
+
+# ---------------------------------------------------------------------------
+# Ambiguous item-name lookup
+# ---------------------------------------------------------------------------
+
+
+class TestAmbiguousItemName:
+    """``bw get item <name>`` searches every field, so another item whose
+    notes mention the name makes the lookup fail with "More than one result"."""
+
+    _AMBIGUOUS = (
+        "More than one result was found. Try getting a specific object by "
+        "`id` instead. The following objects were found:"
+        f"\n{_FAKE_ITEM['id']}\n11111111-2222-3333-4444-555555555555"
+    )
+
+    def test_exact_name_match_is_fetched_by_id(self, tmp_path):
+        listing = _make_ok_proc([
+            {"id": _FAKE_ITEM["id"], "name": "Hermes"},
+            {"id": "11111111-2222-3333-4444-555555555555", "name": "ntfy alerts"},
+        ])
+        with mock.patch(
+            "subprocess.run",
+            side_effect=[
+                _make_ok_proc({}),
+                _make_fail_proc(1, self._AMBIGUOUS),
+                listing,
+                _make_ok_proc(),
+            ],
+        ) as mock_run:
+            secrets, _ = vw.fetch_vaultwarden_secrets(
+                session=_FAKE_SESSION,
+                item_name="Hermes",
+                binary=Path("/usr/bin/bw"),
+                use_cache=False,
+                home_path=tmp_path,
+            )
+        assert secrets["OPENROUTER_API_KEY"] == "sk-or-test"
+        argv = mock_run.call_args.args[0]
+        assert argv[:4] == ["/usr/bin/bw", "get", "item", _FAKE_ITEM["id"]]
+
+    def test_raises_when_no_item_carries_the_exact_name(self, tmp_path):
+        listing = _make_ok_proc([
+            {"id": "aaaaaaaa-0000-0000-0000-000000000000", "name": "Hermes secrets"},
+            {"id": "bbbbbbbb-0000-0000-0000-000000000000", "name": "ntfy alerts"},
+        ])
+        with (
+            mock.patch(
+                "subprocess.run",
+                side_effect=[
+                    _make_ok_proc({}),
+                    _make_fail_proc(1, self._AMBIGUOUS),
+                    listing,
+                ],
+            ),
+            pytest.raises(RuntimeError, match="More than one result"),
+        ):
+            vw.fetch_vaultwarden_secrets(
+                session=_FAKE_SESSION,
+                item_name="Hermes",
+                binary=Path("/usr/bin/bw"),
+                use_cache=False,
+                home_path=tmp_path,
+            )

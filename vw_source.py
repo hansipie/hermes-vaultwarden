@@ -768,6 +768,31 @@ def fetch_vaultwarden_secrets(
     return secrets, warnings
 
 
+def _exact_item_id(
+    bw: Path, session: str, item_name: str, *, appdata_dir: Optional[Path] = None
+) -> Optional[str]:
+    """Id of the one vault item named exactly ``item_name``, if there is one."""
+    child_env = {"BW_SESSION": session}
+    if appdata_dir is not None:
+        child_env["BITWARDENCLI_APPDATA_DIR"] = str(appdata_dir)
+    proc = run_secret_cli(
+        [str(bw), "list", "items", "--search", item_name],
+        allow_env=_BW_ALLOW_ENV,
+        extra_env=child_env,
+        timeout=_BW_RUN_TIMEOUT,
+    )
+    if proc.returncode != 0:
+        return None
+    try:
+        items = json.loads(proc.stdout or "[]")
+    except json.JSONDecodeError:
+        return None
+    exact = [
+        i for i in items if isinstance(i, dict) and i.get("name") == item_name
+    ]
+    return exact[0].get("id") if len(exact) == 1 else None
+
+
 def _run_bw_get_item(
     bw: Path,
     session: str,
@@ -796,7 +821,23 @@ def _run_bw_get_item(
 
     if proc.returncode != 0:
         err = _bw_error_text(proc)
-        raise RuntimeError(f"bw exited {proc.returncode}: {err}")
+        # bw resolves a name by search across every field, so any other item
+        # whose notes mention the name makes the lookup ambiguous.  Fetch by
+        # id when exactly one item carries this exact name.
+        if "more than one result" in err.lower():
+            item_id = _exact_item_id(
+                bw, session, item_name, appdata_dir=appdata_dir
+            )
+            if item_id:
+                proc = run_secret_cli(
+                    [str(bw), "get", "item", item_id],
+                    allow_env=_BW_ALLOW_ENV,
+                    extra_env=child_env,
+                    timeout=_BW_RUN_TIMEOUT,
+                )
+                err = _bw_error_text(proc)
+        if proc.returncode != 0:
+            raise RuntimeError(f"bw exited {proc.returncode}: {err}")
 
     raw = (proc.stdout or "").strip()
     if not raw:
